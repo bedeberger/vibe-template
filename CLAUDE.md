@@ -145,6 +145,7 @@ Ein Hook warnt, er lehrt nicht: die Alternative steht im Volltext der Regel.
 | Mehrdeutige Sammelbegriffe im Prompt klären | `prompt-disambiguation.js` (injiziert Hinweis; Tabelle anfangs leer) | — |
 | Unit-Tests vor dem Commit | `stop-run-unit-tests.js` (Turn-Ende, nicht blockierend) | — |
 | Kein `git stash`/`checkout --`/`restore`/`reset --hard`/`clean`/Force-Push | `permissions.deny` | .claude/settings.json |
+| Keine claude.ai-Connectors im Kontext (Org-MCPs wie Zapier/HubSpot/Atlassian kosten pro Session viele Tokens, das Projekt braucht keinen) | `disableClaudeAiConnectors: true` | .claude/settings.json |
 
 ## Definition of Done
 
