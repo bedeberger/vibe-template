@@ -341,11 +341,15 @@ STALE_AFTER="${WATCHDOG_STALE_AFTER:-900}"
 MAX_SESSION="${WATCHDOG_MAX_SESSION:-21600}"
 
 session_age() {
-  local started now_us
-  started="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$1" 2>/dev/null || echo 0)"
-  [[ -z "${started}" || "${started}" == "0" ]] && { echo 0; return; }  # unknown = fresh
-  now_us="$(awk '{ printf "%d", $1 * 1000000 }' /proc/uptime)"
-  echo $(( (now_us - started) / 1000000 ))
+  # Wall clock, not ActiveEnterTimestampMonotonic: in an LXC, lxcfs virtualises
+  # /proc/uptime to the CONTAINER's uptime while systemd's monotonic stamps count
+  # from the HOST's boot — the difference is negative and every check would end
+  # in the grace branch. Unknown/unparsable = 0 = "fresh", never a restart reason.
+  local started
+  started="$(systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null || true)"
+  [[ -z "${started}" || "${started}" == "n/a" ]] && { echo 0; return; }
+  started="$(date -d "${started}" +%s 2>/dev/null)" || { echo 0; return; }
+  echo $(( $(date +%s) - started ))
 }
 
 # Newest _diag log of a runner dir; prints nothing (and doesn't fail) if none.
