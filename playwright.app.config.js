@@ -7,7 +7,8 @@ const { defineConfig, devices } = require('@playwright/test');
 const fs = require('fs');
 const path = require('path');
 
-const PORT = 3211;
+// E2E_PORT + 1: see playwright.config.js.
+const PORT = process.env.E2E_PORT ? Number(process.env.E2E_PORT) + 1 : 3211;
 const DB = path.join(__dirname, 'tests', '.tmp', 'e2e-app.db');
 
 // Fresh seed per run (the config is evaluated once per run, before the server).

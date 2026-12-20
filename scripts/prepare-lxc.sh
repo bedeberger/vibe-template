@@ -2,12 +2,22 @@
 ###############################################################################
 # prepare-lxc.sh — one-time provisioning of the production LXC
 #
-# Target: Ubuntu 24.04 LTS LXC on Proxmox, behind Nginx Proxy Manager.
-# Full guide: docs/deployment.md.
+# Target: Ubuntu LTS LXC on Proxmox (24.04 or newer), behind Nginx Proxy
+# Manager. Full guide: docs/deployment.md.
 #
 #   sudo ./prepare-lxc.sh                          # defaults below
 #   sudo APP_NAME=my-app PORT=3000 REPO_SLUG=me/my-app ./prepare-lxc.sh
-#   sudo APP_NAME=my-app REPO_SLUG=me/my-app RUNNER_TOKEN=<token> ./prepare-lxc.sh
+#   sudo APP_NAME=my-app REPO_SLUG=me/my-app RUNNER_TOKEN=<token> \
+#        NODE_MAJOR=24 ADMIN_EMAIL=me@example.com \
+#        SSH_AUTHORIZED_KEYS=/root/.ssh/authorized_keys ./prepare-lxc.sh
+#
+# NODE_MAJOR: pass the repo's .nvmrc (the deploy builds better-sqlite3 against
+# this node).
+# ADMIN_EMAIL: fills the admin into app.env and GENERATES its password there —
+# only where a field is still empty, an existing admin is never changed. The
+# password is never printed: read it once on the machine.
+# SSH_AUTHORIZED_KEYS: a keys file ON THIS MACHINE, installed for the service
+# user and the runner user (key login for deploy debugging).
 #
 # RUNNER_TOKEN is the short-lived REGISTRATION token (GitHub → repo → Settings
 # → Actions → Runners → New self-hosted runner). With it, the runners are
@@ -21,17 +31,19 @@
 #
 # Idempotent — safe to run again (e.g. after changing the unit):
 #   1. system packages + build tools (better-sqlite3 compiles natively)
-#   2. Node.js LTS via NodeSource
-#   3. two users: <APP_NAME> (runs the service) + github-runner (deploys)
+#   2. Node.js NODE_MAJOR via NodeSource
+#   3. two users: <APP_NAME> (runs the service) + github-runner (deploys),
+#      with SSH keys if SSH_AUTHORIZED_KEYS is set
 #   4. directories /opt/<app> (code), /var/lib/<app> (DB, logs, backups),
 #      /etc/<app> (app.env with secrets)
-#   5. hardened systemd unit
+#   5. hardened systemd unit + app.env (admin filled in if ADMIN_EMAIL is set)
 #   6. journald retention
 #   7. sudoers: the runner may restart the unit and back up the DB
-#   8. Playwright system libraries (for self-hosted CI; browser binary is per run)
-#   9. RUNNER_COUNT GitHub Actions runners (/opt/actions-runner-<n>), registered
-#      with the label <APP_NAME> and installed as services if RUNNER_TOKEN is set
-#  10. runner watchdog (systemd timer) against the dead broker session
+#   8. RUNNER_COUNT GitHub Actions runners (/opt/actions-runner-<n>), registered
+#      with the label <APP_NAME> and installed as services if RUNNER_TOKEN is
+#      set. They only DEPLOY — tests run on the shared CI VM (ci.yml), so no
+#      browser libraries on this machine.
+#   9. runner watchdog (systemd timer) against the dead broker session
 ###############################################################################
 
 set -euo pipefail
@@ -40,12 +52,15 @@ set -euo pipefail
 APP_NAME="${APP_NAME:-vibe-template}"
 PORT="${PORT:-3000}"
 REPO_SLUG="${REPO_SLUG:-OWNER/${APP_NAME}}"
-NODE_MAJOR="${NODE_MAJOR:-24}"
-RUNNER_VERSION="${RUNNER_VERSION:-2.334.0}"   # https://github.com/actions/runner/releases
-# Two by default: a runner takes ONE job at a time — with a single one, a PR
-# check waits behind a running deploy (and vice versa).
+NODE_MAJOR="${NODE_MAJOR:-24}"                 # fallback only — pass .nvmrc
+# Empty = the latest release (the runner then keeps itself up to date).
+RUNNER_VERSION="${RUNNER_VERSION:-}"
+# Two by default: a runner takes ONE job at a time — with a single one, a
+# manual re-deploy waits behind a stuck job.
 RUNNER_COUNT="${RUNNER_COUNT:-2}"
 RUNNER_TOKEN="${RUNNER_TOKEN:-}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-}"
+SSH_AUTHORIZED_KEYS="${SSH_AUTHORIZED_KEYS:-}"
 # Watchdog: it CHECKS every interval but restarts only on evidence (see there).
 WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-5min}"
 WATCHDOG_GRACE="${WATCHDOG_GRACE:-120}"            # s — never restart a fresh session
@@ -66,8 +81,20 @@ err()  { echo -e "\033[1;31m[ERROR]\033[0m $*" >&2; }
 [[ $EUID -eq 0 ]] || { err "Run as root."; exit 1; }
 [[ "${APP_NAME}" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || { err "APP_NAME must be lowercase [a-z0-9-]: '${APP_NAME}'"; exit 2; }
 [[ "${RUNNER_COUNT}" =~ ^[1-9]$ ]] || { err "RUNNER_COUNT must be 1–9: '${RUNNER_COUNT}'"; exit 2; }
-if [[ -n "${RUNNER_TOKEN}" && "${REPO_SLUG}" == OWNER/* ]]; then
-  err "RUNNER_TOKEN given but REPO_SLUG is still the placeholder '${REPO_SLUG}'."; exit 2
+[[ "${NODE_MAJOR}" =~ ^[0-9]{2}$ ]] || { err "NODE_MAJOR must be a major version like 24: '${NODE_MAJOR}'"; exit 2; }
+if [[ "${REPO_SLUG}" == OWNER/* ]]; then
+  # The slug lands in the unit and the runner URL — a placeholder there is
+  # silently wrong.
+  if [[ -n "${RUNNER_TOKEN}" ]]; then
+    err "RUNNER_TOKEN given but REPO_SLUG is still the placeholder '${REPO_SLUG}'."; exit 2
+  fi
+  warn "REPO_SLUG not set — the unit will say '${REPO_SLUG}'. Pass REPO_SLUG=<owner>/<repo>."
+fi
+if [[ -n "${ADMIN_EMAIL}" && ! "${ADMIN_EMAIL}" =~ ^[^@[:space:]|]+@[^@[:space:]|]+$ ]]; then
+  err "ADMIN_EMAIL is not an e-mail address: '${ADMIN_EMAIL}'"; exit 2
+fi
+if [[ -n "${SSH_AUTHORIZED_KEYS}" && ! -s "${SSH_AUTHORIZED_KEYS}" ]]; then
+  err "SSH_AUTHORIZED_KEYS: no such (non-empty) file: '${SSH_AUTHORIZED_KEYS}'"; exit 2
 fi
 
 # ── 1. System packages ──────────────────────────────────────────────────────
@@ -78,11 +105,15 @@ install_system_packages() {
   apt-get upgrade -y -qq
   # build-essential + python3: better-sqlite3 falls back to node-gyp when no
   # prebuild matches. sqlite3: DB backups. jq/curl: health check. acl/rsync:
-  # deploy. libicu74: the Actions runner (.NET) needs it.
+  # deploy. libicu<N>: the Actions runner (.NET) needs it — N changes with
+  # every Ubuntu release (24.04: 74), so take the one this release ships.
+  local icu
+  icu="$(apt-cache pkgnames libicu | grep -E '^libicu[0-9]+$' | sort -V | tail -n 1 || true)"
+  [[ -n "${icu}" ]] || { err "No libicu<N> package found — the runner could not start."; exit 1; }
   apt-get install -y -qq \
     ca-certificates curl gnupg openssl sudo \
     build-essential python3 git \
-    sqlite3 jq rsync acl unzip libicu74
+    sqlite3 jq rsync acl unzip "${icu}"
 }
 
 # ── 2. Node.js ──────────────────────────────────────────────────────────────
@@ -106,7 +137,19 @@ create_users() {
       log "Creating user '${user}'…"
       useradd --system --create-home --shell /bin/bash "${user}"
     fi
+    install_ssh_keys "${user}"
   done
+}
+
+# Key login for both users (debugging a deploy as the user that ran it).
+# Overwrites authorized_keys: the file given IS the access list.
+install_ssh_keys() {
+  local user="$1" home
+  [[ -n "${SSH_AUTHORIZED_KEYS}" ]] || return 0
+  home="$(getent passwd "${user}" | cut -d: -f6)"
+  install -d -m 0700 -o "${user}" -g "${user}" "${home}/.ssh"
+  install -m 0600 -o "${user}" -g "${user}" "${SSH_AUTHORIZED_KEYS}" "${home}/.ssh/authorized_keys"
+  log "SSH keys installed for '${user}'."
 }
 
 # ── 4. Directories ──────────────────────────────────────────────────────────
@@ -201,12 +244,44 @@ EOF
     chown root:"${APP_USER}" "${CONFIG_DIR}/app.env"
     chmod 0640 "${CONFIG_DIR}/app.env"
   else
-    log "${CONFIG_DIR}/app.env exists (unchanged)."
+    log "${CONFIG_DIR}/app.env exists."
   fi
+  fill_admin
 
   systemctl daemon-reload
   systemctl enable "${APP_NAME}.service" >/dev/null
   log "Service registered (first start happens with the first deploy)."
+}
+
+# Admin into app.env. Only EMPTY fields are filled; an existing admin is never
+# touched. The password is generated here and never printed, so it passes
+# through no terminal log, chat or CI log. Read it once on the machine.
+set_env_line() {  # <file> <KEY> <value> — value must be sed-safe (no |)
+  if grep -q "^$2=" "$1"; then sed -i "s|^$2=.*|$2=$3|" "$1"; else echo "$2=$3" >> "$1"; fi
+}
+
+fill_admin() {
+  local env="${CONFIG_DIR}/app.env" changed=0 cur pw
+  [[ -n "${ADMIN_EMAIL}" ]] || return 0
+  cur="$(sed -n 's/^ADMIN_EMAIL=//p' "${env}" | tail -n 1)"
+  if [[ -z "${cur}" ]]; then
+    set_env_line "${env}" ADMIN_EMAIL "${ADMIN_EMAIL}"
+    log "ADMIN_EMAIL set to ${ADMIN_EMAIL}."; changed=1
+  elif [[ "${cur}" != "${ADMIN_EMAIL}" ]]; then
+    warn "app.env already has ADMIN_EMAIL=${cur} — left unchanged."
+  fi
+  if [[ -z "$(sed -n 's/^ADMIN_PASSWORD=//p' "${env}" | tail -n 1)" ]]; then
+    # Alphanumeric only: safe in an EnvironmentFile and in sed. 30 chars.
+    pw="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 30)"
+    set_env_line "${env}" ADMIN_PASSWORD "${pw}"
+    unset pw
+    log "ADMIN_PASSWORD generated — read it once: sudo grep ^ADMIN_PASSWORD= ${env}"; changed=1
+  fi
+  # A running instance only sees the new admin after a restart.
+  if (( changed )) && systemctl is-active --quiet "${APP_NAME}.service"; then
+    log "Restarting ${APP_NAME} for the new admin…"
+    systemctl restart "${APP_NAME}.service"
+  fi
 }
 
 # ── 6. journald ─────────────────────────────────────────────────────────────
@@ -245,37 +320,40 @@ configure_sudoers() {
   visudo -cf "$f" >/dev/null
 }
 
-# ── 8. Playwright system libraries ─────────────────────────────────────────
-# Self-hosted CI runs e2e/e2e-app here. The runner user has no sudo for apt,
-# so `playwright install --with-deps` can't run in the job — the OS libs
-# (libnss3, libasound2t64, …) are installed once here, as root; the job only
-# downloads the browser binary into the runner's cache. Playwright's own
-# resolver picks the package list, so it doesn't drift.
-install_playwright_deps() {
-  log "Installing Playwright system libraries for Chromium…"
-  export DEBIAN_FRONTEND=noninteractive
-  if ! (cd /tmp && npx --yes playwright install-deps chromium >/dev/null); then
-    warn "playwright install-deps reported errors — check before the first self-hosted CI run."
-  fi
-}
-
-# ── 9. GitHub Actions runners ───────────────────────────────────────────────
+# ── 8. GitHub Actions runners ───────────────────────────────────────────────
 runner_labels() { echo "self-hosted,linux,${APP_NAME}"; }
 
 install_github_runners() {
   local arch="x64"
   case "$(uname -m)" in aarch64|arm64) arch="arm64" ;; esac
-  local tgz="actions-runner-linux-${arch}-${RUNNER_VERSION}.tar.gz"
-  local cache="/var/cache/actions-runner"
+  local cache="/var/cache/actions-runner" tgz="" n dir name
   install -d -m 0755 "${cache}"
-  if [[ ! -f "${cache}/${tgz}" ]]; then
-    log "Downloading GitHub Actions runner v${RUNNER_VERSION}…"
-    curl -fsSL --retry 5 -o "${cache}/${tgz}.part" \
-      "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/${tgz}"
-    mv "${cache}/${tgz}.part" "${cache}/${tgz}"
-  fi
 
-  local n dir name
+  # Only fetch a tarball if a runner dir still has to be unpacked; installed
+  # runners update themselves.
+  for n in $(seq 1 "${RUNNER_COUNT}"); do
+    [[ -x "${RUNNER_BASE}-${n}/config.sh" ]] && continue
+    local version="${RUNNER_VERSION}"
+    if [[ -z "${version}" ]]; then
+      version="$(curl -fsSL --retry 3 https://api.github.com/repos/actions/runner/releases/latest \
+        | jq -r '.tag_name // empty' | sed 's/^v//' || true)"
+    fi
+    if [[ -z "${version}" ]]; then
+      # API unreachable or rate-limited: the newest tarball already here will do.
+      version="$( (ls -1 "${cache}" 2>/dev/null || true) \
+        | sed -nE "s/^actions-runner-linux-${arch}-([0-9.]+)\.tar\.gz$/\1/p" | sort -V | tail -n 1)"
+    fi
+    [[ -n "${version}" ]] || { err "Cannot determine the runner version — set RUNNER_VERSION."; exit 1; }
+    tgz="actions-runner-linux-${arch}-${version}.tar.gz"
+    if [[ ! -f "${cache}/${tgz}" ]]; then
+      log "Downloading GitHub Actions runner v${version}…"
+      curl -fsSL --retry 5 -o "${cache}/${tgz}.part" \
+        "https://github.com/actions/runner/releases/download/v${version}/${tgz}"
+      mv "${cache}/${tgz}.part" "${cache}/${tgz}"
+    fi
+    break
+  done
+
   for n in $(seq 1 "${RUNNER_COUNT}"); do
     dir="${RUNNER_BASE}-${n}"
     name="$(hostname)-${n}"
@@ -283,7 +361,7 @@ install_github_runners() {
       log "Unpacking runner ${n} → ${dir}"
       install -d -o "${RUNNER_USER}" -g "${RUNNER_USER}" -m 0755 "${dir}"
       sudo -u "${RUNNER_USER}" tar xzf "${cache}/${tgz}" -C "${dir}"
-      "${dir}/bin/installdependencies.sh" >/dev/null 2>&1 || warn "installdependencies.sh reported errors (libicu74 is installed)."
+      "${dir}/bin/installdependencies.sh" >/dev/null 2>&1 || warn "installdependencies.sh reported errors (libicu is installed)."
     fi
     if [[ -f "${dir}/.runner" ]]; then
       log "Runner ${n} already registered."
@@ -305,7 +383,7 @@ install_github_runners() {
   done
 }
 
-# ── 10. Runner watchdog ─────────────────────────────────────────────────────
+# ── 9. Runner watchdog ──────────────────────────────────────────────────────
 # A runner occasionally loses its long-poll connection to the GitHub broker
 # on the busy → idle transition and never asks for work again — process and
 # heartbeat live on, GitHub shows it "online", jobs hang in "Waiting for a
@@ -446,12 +524,17 @@ print_next_steps() {
    (labels: $(runner_labels)).
 EOF
   fi
+  echo
+  if grep -qE '^ADMIN_(EMAIL|PASSWORD)=$' "${CONFIG_DIR}/app.env"; then
+    echo " • Admin missing: re-run with ADMIN_EMAIL=<mail> (generates the password),"
+    echo "   or fill ADMIN_EMAIL/ADMIN_PASSWORD in ${CONFIG_DIR}/app.env by hand."
+  else
+    echo " • Admin set — read the password once: sudo grep ^ADMIN_PASSWORD= ${CONFIG_DIR}/app.env"
+  fi
   cat <<EOF
-
- • Fill ${CONFIG_DIR}/app.env (ADMIN_EMAIL, ADMIN_PASSWORD[, OIDC_CLIENT_SECRET]).
- • GitHub → Settings → Variables: DEPLOY_ENABLED=true, optionally
-   SELF_HOSTED_CI=true (tests run here instead of on GitHub-hosted runners),
+ • GitHub → Settings → Variables: DEPLOY_ENABLED=true,
    plus APP_NAME=${APP_NAME} / PORT=${PORT} if not the defaults.
+ • Tests run on the shared CI VM: a runner there with labels ${APP_NAME},ci.
  • Nginx Proxy Manager: Proxy Host → http://${ip}:${PORT}, SSL on.
 
  Service:  systemctl status ${APP_NAME}   ·   journalctl -u ${APP_NAME} -f
@@ -468,7 +551,6 @@ setup_directories
 create_systemd_unit
 configure_journald
 configure_sudoers
-install_playwright_deps
 install_github_runners
 install_runner_watchdog
 print_next_steps

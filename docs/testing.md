@@ -130,12 +130,13 @@ grüner Test mit kaputter UI.
 - **Test öffnet die Repo-DB** → Fehler `DB_PATH missing`: die Temp-DB vor dem
   ersten `require` setzen (Unit: `useTempDb()` aus tests/_helpers/temp-db.js;
   Integration: `bootstrap()`).
-- **Port belegt:** e2e nutzt 3210, e2e-app 3211; lokal wird ein bereits laufender
+- **Port belegt:** e2e nutzt 3210, e2e-app 3211 (mit `E2E_PORT` gesetzt: dieser
+  und der nächste — so trennt die gemeinsame CI-VM parallele Repos); lokal wird ein bereits laufender
   Server auf diesem Port wiederverwendet (`reuseExistingServer`), in CI nie.
 
 ## CI
 
 [.github/workflows/ci.yml](../.github/workflows/ci.yml) führt audit + gitleaks →
 Migrations-Gates → Unit → Integration → E2E → E2E-App in einem Job aus; der
-Playwright-Report wird bei Fehler hochgeladen. Wo es läuft (GitHub-hosted oder
-der LXC-Runner): [deployment.md](deployment.md).
+Playwright-Report wird bei Fehler hochgeladen. Wo es läuft (CI-VM des Homelabs,
+Fork-PRs GitHub-hosted): [deployment.md](deployment.md).

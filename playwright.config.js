@@ -6,7 +6,9 @@
 // docs/testing.md.
 const { defineConfig, devices } = require('@playwright/test');
 
-const PORT = 3210;
+// E2E_PORT: shared CI VM, several repos run Playwright side by side — the
+// runner's .env sets its own port pair (E2E_PORT and E2E_PORT + 1).
+const PORT = Number(process.env.E2E_PORT) || 3210;
 
 module.exports = defineConfig({
   testDir: './tests/e2e',

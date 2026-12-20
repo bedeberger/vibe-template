@@ -3,10 +3,15 @@ name: CI
 # The test gate. Runs on every PR and every push to main. A green run on main
 # is what triggers the deploy (deploy.yml, `workflow_run`).
 #
-# WHERE it runs: GitHub-hosted by default. With the repository variable
-# SELF_HOSTED_CI=true it runs on the LXC runners (scripts/prepare-lxc.sh) —
-# warm node_modules + browser cache, same Node binary as prod. FORK PRs always
-# stay on GitHub-hosted: foreign code never runs on the prod box.
+# WHERE it runs: on the shared CI VM of the hosting homelab (runner labels
+# `vibe-template` + `ci`), never on the prod LXC — its runners only deploy. FORK
+# PRs always stay on GitHub-hosted: foreign code never runs on our machines.
+# Fallback if the CI VM is down: repository variable CI_ON_GITHUB=true.
+#
+# The CI VM is shared by several repos, so the heavy part takes CPU units from
+# its budget (`ci-slot`) and gives them back at the end; on GitHub-hosted
+# runners the tool is missing and the steps are no-ops. Its runner sets
+# E2E_PORT, so the Playwright ports don't collide with other repos.
 #
 # ONE job, all suites in sequence: one checkout + one `npm ci` + one browser
 # install. Splitting into jobs would pay the setup N times for a suite that
@@ -30,9 +35,9 @@ jobs:
   test:
     name: Checks + Unit + Integration + Playwright
     runs-on: >-
-      ${{ vars.SELF_HOSTED_CI == 'true'
+      ${{ vars.CI_ON_GITHUB != 'true'
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && fromJSON(format('["self-hosted","linux","{0}"]', vars.APP_NAME || 'vibe-template'))
+      && fromJSON('["vibe-template","ci"]')
       || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
@@ -68,11 +73,23 @@ jobs:
           node scripts/migrations-lock.js
           npm run squash:check
 
+      # 4 units = --test-concurrency=4 of the unit/integration suites (Playwright
+      # runs with 1 worker under CI). Held until "Release CPU budget" / job end.
+      - name: Take CPU budget of the CI VM
+        timeout-minutes: 25
+        run: |
+          if command -v ci-slot >/dev/null; then
+            ci-slot status
+            ci-slot hold 4
+          else
+            echo "no ci-slot on this runner — running without budget"
+          fi
+
       - run: npm run test:unit
       - run: npm run test:integration
 
-      # Hosted: browser + OS libs. Self-hosted: browser only — the runner has no
-      # sudo for apt; prepare-lxc.sh installed the OS libs once as root.
+      # Hosted: browser + OS libs. CI VM: browser only — the OS libs are
+      # installed there once by the homelab (Ubuntu 26.04 needs Playwright ≥ 1.64).
       - name: Install Playwright browser
         run: |
           if [ "${{ runner.environment }}" = "github-hosted" ]; then
@@ -83,6 +100,11 @@ jobs:
 
       - run: npm run test:e2e
       - run: npm run test:e2e-app
+
+      - name: Release CPU budget
+        if: always()
+        run: |
+          if command -v ci-slot >/dev/null; then ci-slot release; fi
 
       - name: Upload Playwright report on failure
         if: failure()

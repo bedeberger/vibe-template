@@ -1,6 +1,6 @@
 # Deployment — LXC hinter Nginx Proxy Manager
 
-Produktion läuft in **einem LXC-Container** (Ubuntu 24.04 auf Proxmox) als
+Produktion läuft in **einem LXC-Container** (Ubuntu LTS ab 24.04 auf Proxmox) als
 gehärteter systemd-Dienst. **Nginx Proxy Manager (NPM)** davor terminiert TLS und
 leitet an den Container weiter. Deploys laufen automatisch: ein grüner CI-Lauf auf
 `main` löst [deploy.yml](../.github/workflows/deploy.yml) aus, das auf einem
@@ -8,7 +8,7 @@ leitet an den Container weiter. Deploys laufen automatisch: ein grüner CI-Lauf 
 Deploy-Secrets in GitHub.
 
 ```
- push main ──► CI (GitHub-hosted, oder die LXC-Runner mit SELF_HOSTED_CI=true:
+ push main ──► CI (CI-VM des Homelabs, Labels vibe-template+ci; Fork-PRs GitHub-hosted:
                    audit, gitleaks, unit, integration, e2e, e2e-app)
                  │ grün
                  ▼
@@ -36,9 +36,8 @@ pct create 120 local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst \
   (`ProtectSystem=`, `PrivateTmp=`) im Container funktionsfähig.
 - **Statische IP** (oder DHCP-Reservierung): NPM leitet dorthin weiter.
 - Grösse: die App braucht ~150–250 MB RAM. 2 GB lassen Platz für `npm ci`
-  (nativer Build von better-sqlite3) während Deploys. Läuft auch CI hier
-  (`SELF_HOSTED_CI=true`), 4 GB / 4 Kerne geben — schwer ist Playwrights
-  Chromium, nicht die App.
+  (nativer Build von better-sqlite3) während Deploys. Die Tests laufen nicht
+  hier, sondern auf der gemeinsamen CI-VM (siehe ci.yml).
 - Das Rootfs auf einen Storage legen, der im Proxmox-Backup-Job ist — die
   SQLite-DB liegt in `/var/lib/<app>`.
 
@@ -54,23 +53,26 @@ chmod +x prepare-lxc.sh
 # RUNNER_TOKEN = Registrierungs-Token: GitHub → Repo → Settings → Actions →
 # Runners → New self-hosted runner (gültig ~1 h). Ohne ihn werden die Runner nur
 # heruntergeladen; das Skript später mit dem Token erneut ausführen.
-APP_NAME=my-app PORT=3000 REPO_SLUG=you/my-app RUNNER_TOKEN=<token> ./prepare-lxc.sh
+# NODE_MAJOR = Inhalt von .nvmrc. ADMIN_EMAIL erzeugt das Admin-Passwort im
+# LXC (nie ausgegeben). SSH_AUTHORIZED_KEYS: Key-Datei für Dienst- und Runner-User.
+APP_NAME=my-app PORT=3000 REPO_SLUG=you/my-app RUNNER_TOKEN=<token> \
+  NODE_MAJOR=24 ADMIN_EMAIL=admin@example.com \
+  SSH_AUTHORIZED_KEYS=/root/.ssh/authorized_keys ./prepare-lxc.sh
 ```
 
 Es ist idempotent und richtet ein:
 
 | Was | Wo |
 | --- | --- |
-| Node.js 24 LTS, Build-Tools, sqlite3, jq, rsync, acl | System |
-| Dienstbenutzer `<app>`, Deploy-Benutzer `github-runner` | `/etc/passwd` |
+| Node.js `NODE_MAJOR`, Build-Tools, sqlite3, jq, rsync, acl, das `libicu` des Releases | System |
+| Dienstbenutzer `<app>`, Deploy-Benutzer `github-runner` (mit `SSH_AUTHORIZED_KEYS` als `authorized_keys`) | `/etc/passwd`, `~/.ssh` |
 | App-Code (bei jedem Deploy ersetzt) | `/opt/<app>` (Runner darf per ACL schreiben) |
 | SQLite-DB + WAL, Sessions, `app.log*`, `backups/` | `/var/lib/<app>` (0750) |
-| Secrets | `/etc/<app>/app.env` (`root:<app>`, 0640) — `SESSION_SECRET` wird generiert |
+| Secrets | `/etc/<app>/app.env` (`root:<app>`, 0640) — `SESSION_SECRET` wird generiert; mit `ADMIN_EMAIL` auch `ADMIN_PASSWORD` (nur leere Felder) |
 | Gehärtete Unit `<app>.service` | `/etc/systemd/system/` |
 | journald-Aufbewahrung (persistent, 500 MB / 1 Monat) | `/etc/systemd/journald.conf.d/` |
 | sudoers: Runner darf `systemctl restart/start/stop/status <app>` und `env`/`sqlite3` als `<app>` ausführen | `/etc/sudoers.d/<app>-runner` |
-| Playwright-Systembibliotheken für Chromium (für self-hosted CI) | System |
-| `RUNNER_COUNT` (Standard 2) GitHub-Actions-Runner, Label `<app>`, registriert + als Dienste laufend, wenn `RUNNER_TOKEN` gesetzt ist | `/opt/actions-runner-<n>` |
+| `RUNNER_COUNT` (Standard 2) GitHub-Actions-Runner (neueste Version, nur Deploy), Label `<app>`, registriert + als Dienste laufend, wenn `RUNNER_TOKEN` gesetzt ist | `/opt/actions-runner-<n>` |
 | Runner-Watchdog (Timer, alle 5 min) | `/usr/local/sbin/<app>-runner-watchdog` |
 
 Die Unit fixiert `NODE_ENV=production`, `PORT`, `DB_PATH` und `LOG_PATH`. Unter
@@ -110,8 +112,10 @@ auf der Maschine `systemctl list-units 'actions.runner.*'`.
 
 ## 4. Konfigurieren und aktivieren
 
-1. `nano /etc/my-app/app.env` — `ADMIN_EMAIL` + `ADMIN_PASSWORD` setzen (und
-   `OIDC_CLIENT_SECRET`, falls OIDC). Mehr gehört nicht hinein: Zeitzone,
+1. Admin: mit `ADMIN_EMAIL=…` beim Einrichten ist er schon eingetragen, das
+   Passwort einmal im LXC ablesen (`sudo grep ^ADMIN_PASSWORD= /etc/my-app/app.env`)
+   und in den Passwort-Manager legen. Sonst `nano /etc/my-app/app.env` —
+   `ADMIN_EMAIL` + `ADMIN_PASSWORD` setzen. `OIDC_CLIENT_SECRET` nur bei OIDC. Mehr gehört nicht hinein: Zeitzone,
    Login-Methode, OIDC-Issuer/Client-ID/Redirect-URI und Job-Aufbewahrung stellt
    der Admin nach dem ersten Deploy in der App ein (Admin-Konsole →
    Einstellungen). Die Redirect-URI ist die **öffentliche** URL
@@ -122,7 +126,7 @@ auf der Maschine `systemctl list-units 'actions.runner.*'`.
    | Variable | Wert |
    | --- | --- |
    | `DEPLOY_ENABLED` | `true` (der Deploy-Job wird übersprungen, bis dies gesetzt ist) |
-   | `SELF_HOSTED_CI` | `true`, um CI auf den LXC-Runnern laufen zu lassen (Fork-PRs bleiben immer GitHub-hosted) |
+   | `CI_ON_GITHUB` | nur als Notlösung: `true` lässt CI auf GitHub-hosted laufen, falls die CI-VM ausfällt (Fork-PRs laufen immer dort) |
    | `APP_NAME` | `my-app` (nur wenn nicht `vibe-template`) |
    | `PORT` | nur wenn nicht `3000` |
 

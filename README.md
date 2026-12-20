@@ -140,9 +140,10 @@ Beim ersten Mal: `npx playwright install chromium`. Konzept: [docs/testing.md](d
 
 ## Deployment (self-hosted)
 
-Ein LXC-Container (Ubuntu 24.04, Proxmox) hinter **Nginx Proxy Manager**.
+Ein LXC-Container (Ubuntu LTS ab 24.04, Proxmox) hinter **Nginx Proxy Manager**.
 [scripts/prepare-lxc.sh](scripts/prepare-lxc.sh) richtet ihn ein (Node, Benutzer,
-gehärtete systemd-Unit, sudoers, GitHub-Runner); danach deployt jeder grüne
+gehärtete systemd-Unit, sudoers, Admin-Zugang, Deploy-Runner; Tests laufen auf
+einer gemeinsamen CI-VM mit den Labels `<slug>,ci`); danach deployt jeder grüne
 CI-Lauf auf `main` automatisch ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)):
 DB-Backup → Migrations-Probelauf auf einer Kopie → rsync → Restart → `/healthz` →
 Rollback bei Fehler. Schritt-für-Schritt-Anleitung inkl. NPM-Proxy-Host:
